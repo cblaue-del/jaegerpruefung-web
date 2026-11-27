@@ -10,6 +10,7 @@ Enthält:
 import os
 import shutil
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import openpyxl
@@ -33,6 +34,11 @@ CREATE TABLE IF NOT EXISTS answers (
     letter TEXT NOT NULL CHECK(letter IN ('A','B','C','D')),
     text TEXT NOT NULL DEFAULT '',
     is_correct INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS stats (
@@ -284,6 +290,10 @@ def import_excel(conn, path, bilder_zielordner=None, audio_zielordner=None, dele
                 cur.execute("DELETE FROM questions WHERE id = ?", (row["id"],))
                 geloescht.append(row["frage"])
 
+    # Stand der Fragen festhalten (wandert mit der Datenbankdatei, z. B. auch
+    # in die Online-Version, im Gegensatz zum Dateidatum, das sich bei jedem
+    # Üben bzw. beim Hochladen ändert).
+    _set_meta(conn, "letzter_import", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     conn.commit()
     return {
         "neu": neu,
@@ -293,6 +303,43 @@ def import_excel(conn, path, bilder_zielordner=None, audio_zielordner=None, dele
         "fehler": fehler,
         "gesamt": neu + aktualisiert,
     }
+
+
+def _set_meta(conn, key, value):
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def format_db_stand(conn):
+    """Textform für die Anzeige 'Stand der Fragen', z. B. '18.11.2026 17:54'.
+
+    Bevorzugt wird der beim letzten Import/Sync gespeicherte Zeitpunkt. Ist
+    keiner vorhanden (Datenbank wurde noch nicht mit der neuen Version
+    importiert), wird ersatzweise das Dateidatum genutzt und mit
+    '(Dateidatum)' gekennzeichnet. Rückgabe '' wenn nichts ermittelbar ist."""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = 'letzter_import'").fetchone()
+        if row and row["value"]:
+            dt = datetime.strptime(row["value"], "%Y-%m-%d %H:%M:%S")
+            return dt.strftime("%d.%m.%Y %H:%M")
+    except (sqlite3.Error, ValueError):
+        pass
+    try:
+        pfad = conn.execute("PRAGMA database_list").fetchone()["file"]
+        if pfad and os.path.isfile(pfad):
+            dt = datetime.fromtimestamp(os.path.getmtime(pfad))
+            return dt.strftime("%d.%m.%Y %H:%M") + " (Dateidatum)"
+    except (sqlite3.Error, OSError, KeyError, IndexError, TypeError):
+        pass
+    return ""
+
+
+def hat_erlaeuterung(frage):
+    """True, wenn zur Frage (dict aus get_questions) eine Erläuterung hinterlegt ist."""
+    return bool((frage.get("erlaeuterung") or "").strip())
 
 
 def list_categories(conn):
