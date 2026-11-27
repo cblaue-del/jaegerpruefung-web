@@ -13,10 +13,18 @@ ausschließlich aus der mitgelieferten Datenbank, aktualisiert wird sie,
 indem eine neue Version davon ins Repository hochgeladen wird (siehe
 README_WEB.md).
 
-Es gibt außerdem bewusst kein Login und keinen dauerhaften Fortschritt:
-jede Sitzung im Browser ist unabhängig, die Auswertung lebt nur so
-lange, wie die Seite geöffnet ist. Das hält die App einfach und kommt
-ohne Nutzerverwaltung aus.
+Es gibt außerdem bewusst kein Login und keine zentrale Speicherung von
+Fortschritt: jede Sitzung im Browser ist unabhängig. Der persönliche
+Lernstand (welche Fragen richtig/falsch beantwortet wurden, Grundlage des
+Lernmodus) lebt in der jeweiligen Browser-Sitzung und kann von jedem
+Nutzer selbst als Datei gesichert und später wieder geladen werden.
+
+Optional (wenn in den Streamlit-Secrets ein Abschnitt [supabase] mit url und
+key eingetragen ist): Anmeldung mit Benutzername und PIN. Dann wird der
+Lernstand automatisch in einer externen Supabase-Datenbank gespeichert und
+beim Anmelden geladen (siehe lernstand_cloud.py und supabase_einrichtung.sql).
+Ohne diese Einstellung verhält sich die App wie oben beschrieben. Die
+Fragendatenbank selbst bleibt in jedem Fall schreibgeschützt.
 """
 import base64
 import os
@@ -27,7 +35,18 @@ import streamlit as st
 from PIL import Image
 
 import db
-from quiz_logic import QuizSession
+from lernstand_cloud import CloudFehler, LoginFehler, SupabaseLernstand
+from quiz_logic import (
+    QuizSession,
+    frage_key,
+    lernstand_aus_json,
+    lernstand_zu_json,
+    lernstand_zusammenfuehren,
+    priorisiere,
+    stat_aktualisiert,
+    status_zaehler,
+    zaehler_text,
+)
 
 APP_TITLE = "Jägerprüfung – Fragentrainer"
 
@@ -71,6 +90,17 @@ def get_connection():
     return conn
 
 
+@st.cache_resource
+def get_cloud():
+    """Verbindung zum Online-Speicher für den Lernstand, falls in den
+    Streamlit-Secrets konfiguriert ([supabase] url, key), sonst None."""
+    try:
+        cfg = st.secrets["supabase"]
+        return SupabaseLernstand(cfg["url"], cfg["key"])
+    except Exception:
+        return None
+
+
 @st.cache_data
 def logo_base64(dateiname):
     pfad = resource_path(dateiname)
@@ -100,6 +130,11 @@ def init_state():
     ss.setdefault("selected_text", "")
     ss.setdefault("pruef_hinweis", None)
     ss.setdefault("answer_order", {})  # question_id -> gemischte Antwortliste
+    ss.setdefault("lernstand", {})  # frage_key -> Lernstand-Datensatz (nur diese Sitzung)
+    ss.setdefault("lernstand_meldung", None)
+    ss.setdefault("benutzer", None)  # angemeldeter Benutzername (nur mit Online-Speicher)
+    ss.setdefault("cloud_offen", set())  # Fragen, die noch nicht online gespeichert sind
+    ss.setdefault("cloud_warnung", None)
 
 
 def _reset_question_state():
@@ -134,6 +169,163 @@ def render_header():
     )
 
 
+# ------------------------------------------------------------- Lernstand
+def _stat_von(frage):
+    return st.session_state.lernstand.get(frage_key(frage["frage"]))
+
+
+def _cloud_speichern(keys):
+    """Speichert die angegebenen Fragen online (nur wenn angemeldet). Schlägt
+    das fehl, werden sie vorgemerkt und beim nächsten Mal mitgespeichert."""
+    ss = st.session_state
+    cloud = get_cloud()
+    if cloud is None or not ss.benutzer:
+        return
+    offen = set(ss.cloud_offen) | set(keys)
+    try:
+        cloud.speichern(ss.benutzer, {k: ss.lernstand[k] for k in offen if k in ss.lernstand})
+        ss.cloud_offen = set()
+        ss.cloud_warnung = None
+    except CloudFehler:
+        ss.cloud_offen = offen
+        ss.cloud_warnung = (
+            "Dein Lernstand konnte gerade nicht online gespeichert werden. "
+            "Es wird beim nächsten Mal erneut versucht."
+        )
+
+
+def _lernstand_buchen(frage, richtig):
+    ls = st.session_state.lernstand
+    key = frage_key(frage["frage"])
+    ls[key] = stat_aktualisiert(ls.get(key), richtig)
+    _cloud_speichern([key])
+
+
+def _lernstand_laden():
+    datei = st.session_state.get("lernstand_upload")
+    if datei is None:
+        return
+    try:
+        geladen = lernstand_aus_json(datei.getvalue().decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        st.session_state.lernstand_meldung = ("error", "Die Datei konnte nicht gelesen werden.")
+        return
+    st.session_state.lernstand = lernstand_zusammenfuehren(st.session_state.lernstand, geladen)
+    _cloud_speichern(list(geladen))
+    st.session_state.lernstand_meldung = (
+        "success", f"Lernstand geladen ({len(geladen)} Fragen)."
+    )
+
+
+def _lernstand_sichern_button(key):
+    if not st.session_state.lernstand:
+        return
+    st.download_button(
+        "Lernstand sichern (Datei)",
+        data=lernstand_zu_json(st.session_state.lernstand),
+        file_name="lernstand_jaegerpruefung.json",
+        mime="application/json",
+        key=key,
+        help="Speichert deinen Lernstand als Datei auf deinem Gerät. Beim nächsten "
+        "Besuch kannst du sie wieder laden.",
+    )
+
+
+# ----------------------------------------------------------------- Konto
+def _abmelden():
+    ss = st.session_state
+    ss.benutzer = None
+    ss.lernstand = {}  # auf gemeinsam genutzten Geräten nichts zurücklassen
+    ss.cloud_offen = set()
+    ss.cloud_warnung = None
+
+
+def _anmeldung(cloud, aktion, name, pin):
+    """Meldet an bzw. registriert; lädt den Online-Lernstand und führt ihn mit
+    dem der aktuellen Sitzung zusammen. Gibt True bei Erfolg zurück."""
+    ss = st.session_state
+    try:
+        if aktion == "registrieren":
+            benutzer = cloud.registrieren(name, pin)
+            online = {}
+        else:
+            benutzer = cloud.anmelden(name, pin)
+            online = cloud.laden(benutzer)
+    except (LoginFehler, CloudFehler) as e:
+        st.error(str(e))
+        return False
+    ss.benutzer = benutzer
+    ss.lernstand = lernstand_zusammenfuehren(online, ss.lernstand)
+    ss.cloud_offen = set()
+    unterschied = [k for k, v in ss.lernstand.items() if online.get(k) != v]
+    if unterschied:
+        _cloud_speichern(unterschied)
+    return True
+
+
+def _konto_bereich():
+    cloud = get_cloud()
+    if cloud is None:
+        return
+    ss = st.session_state
+
+    if ss.benutzer:
+        links, rechts = st.columns([3, 1])
+        with links:
+            st.caption(
+                f"👤 Angemeldet als **{ss.benutzer}** – dein Lernstand wird automatisch gespeichert."
+            )
+        with rechts:
+            st.button("Abmelden", on_click=_abmelden)
+        with st.expander("Konto löschen"):
+            st.caption(
+                "Löscht deinen Benutzer und deinen gesamten Lernstand online. "
+                "Das lässt sich nicht rückgängig machen."
+            )
+            with st.form("konto_loeschen_form"):
+                pin = st.text_input("PIN zur Bestätigung", type="password")
+                loeschen = st.form_submit_button("Konto endgültig löschen")
+            if loeschen:
+                try:
+                    cloud.konto_loeschen(ss.benutzer, pin)
+                except (LoginFehler, CloudFehler) as e:
+                    st.error(str(e))
+                else:
+                    _abmelden()
+                    st.rerun()
+        return
+
+    with st.expander("Anmelden – damit dein Lernstand automatisch gespeichert wird"):
+        st.caption(
+            "Wähle einen Benutzernamen (am besten ein Pseudonym, kein Klarname) und einen "
+            "PIN. Dein Lernstand wird dann online gespeichert und beim Anmelden wieder "
+            "geladen – auf jedem Gerät. Gespeichert werden nur Benutzername, PIN (als "
+            "Hash) und pro Frage, wie oft du sie richtig/falsch beantwortet hast."
+        )
+        tab_login, tab_neu = st.tabs(["Anmelden", "Neu registrieren"])
+        erfolg = False
+        with tab_login:
+            with st.form("login_form"):
+                name = st.text_input("Benutzername", key="login_name")
+                pin = st.text_input("PIN", type="password", key="login_pin")
+                absenden = st.form_submit_button("Anmelden", type="primary")
+            if absenden:
+                erfolg = _anmeldung(cloud, "anmelden", name, pin)
+        with tab_neu:
+            with st.form("registrieren_form"):
+                name2 = st.text_input("Benutzername wählen", key="reg_name")
+                pin2 = st.text_input("PIN wählen (mindestens 4 Zeichen)", type="password", key="reg_pin")
+                pin3 = st.text_input("PIN wiederholen", type="password", key="reg_pin2")
+                absenden2 = st.form_submit_button("Registrieren", type="primary")
+            if absenden2:
+                if pin2 != pin3:
+                    st.error("Die beiden PIN-Eingaben stimmen nicht überein.")
+                else:
+                    erfolg = _anmeldung(cloud, "registrieren", name2, pin2)
+        if erfolg:
+            st.rerun()
+
+
 # --------------------------------------------------------- Startbildschirm
 def show_start_screen(conn):
     render_header()
@@ -150,16 +342,31 @@ def show_start_screen(conn):
     stand = db.format_db_stand(conn)
     st.caption(f"{total} Fragen in der Datenbank" + (f"  ·  Stand: {stand}" if stand else ""))
 
+    _konto_bereich()
+
     kategorien = db.list_categories(conn)
     gewaehlte_kategorien = st.multiselect(
         "Kategorie(n)", kategorien, key="start_kategorien",
         help="Keine Auswahl = alle Kategorien. Es können auch mehrere gleichzeitig gewählt werden.",
     )
 
-    anzahl_in_kategorie = len(db.get_questions(conn, kategorie=gewaehlte_kategorien))
-    st.caption(f"{anzahl_in_kategorie} Fragen in dieser Auswahl")
+    auswahl_fragen = db.get_questions(conn, kategorie=gewaehlte_kategorien)
+    st.caption(f"{len(auswahl_fragen)} Fragen in dieser Auswahl")
+    st.caption(
+        "Dein Lernstand in dieser Auswahl:  "
+        + zaehler_text(status_zaehler(auswahl_fragen, _stat_von))
+    )
 
-    shuffle = st.checkbox("Zufällige Reihenfolge", value=True, key="start_shuffle")
+    lernmodus = st.checkbox(
+        "Lernmodus: neue und oft falsche Fragen bevorzugen",
+        value=False,
+        key="start_lernmodus",
+        help="Fragen, die du noch nicht kennst oder häufig falsch beantwortet hast, "
+        "werden bevorzugt gestellt; sicher beherrschte nur noch gelegentlich. "
+        "Die Reihenfolge ist dann nach Lernbedarf gewichtet.",
+    )
+    shuffle = st.checkbox("Zufällige Reihenfolge", value=True, key="start_shuffle",
+                          disabled=lernmodus)
     limit = st.number_input(
         "Maximale Anzahl Fragen (0 = alle)",
         min_value=0,
@@ -173,18 +380,38 @@ def show_start_screen(conn):
 
     st.button(
         "Start", type="primary", on_click=_start_quiz,
-        args=(conn, gewaehlte_kategorien, shuffle, limit),
+        args=(conn, gewaehlte_kategorien, shuffle, limit, lernmodus),
     )
 
+    with st.expander("Lernstand sichern / laden"):
+        st.caption(
+            "Ohne Anmeldung wird dein Lernstand nicht gespeichert und ist nur für dich "
+            "sichtbar. Er gilt, solange diese Seite geöffnet ist. Wenn du ihn behalten "
+            "willst, sichere ihn als Datei und lade ihn beim nächsten Mal wieder "
+            "(mit Anmeldung geschieht das automatisch)."
+        )
+        meldung = st.session_state.lernstand_meldung
+        if meldung:
+            getattr(st, meldung[0])(meldung[1])
+        _lernstand_sichern_button("sichern_start")
+        st.file_uploader(
+            "Gesicherten Lernstand laden", type="json", key="lernstand_upload",
+            on_change=_lernstand_laden,
+        )
 
-def _start_quiz(conn, kategorien, shuffle, limit):
+
+def _start_quiz(conn, kategorien, shuffle, limit, lernmodus=False):
     fragen = db.get_questions(conn, kategorie=kategorien)
     if not fragen:
         st.session_state.pruef_hinweis = None
         st.session_state.screen = "start"
         st.toast("Für diese Auswahl sind keine Fragen vorhanden.")
         return
-    if limit and 0 < limit < len(fragen):
+    if lernmodus:
+        # nach Lernbedarf gewichtete Reihenfolge (neue/oft falsche zuerst)
+        fragen = priorisiere(fragen, _stat_von, anzahl=int(limit or 0))
+        shuffle = False
+    elif limit and 0 < limit < len(fragen):
         fragen = random.sample(fragen, limit)
         if not shuffle:
             fragen.sort(key=lambda f: f["id"])
@@ -276,6 +503,7 @@ def _pruefe_antwort():
         is_correct = session.check(selected)
         st.session_state.selected_letters = selected
 
+    _lernstand_buchen(q, is_correct)
     st.session_state.checked = True
     st.session_state.last_correct = is_correct
     st.session_state.pruef_hinweis = None
@@ -309,6 +537,9 @@ def show_question_screen(conn):
     with kopf_rechts:
         if q["kategorie"]:
             st.caption(q["kategorie"])
+
+    if st.session_state.cloud_warnung:
+        st.warning(st.session_state.cloud_warnung)
 
     st.markdown(f"### {q['frage']}")
 
@@ -403,6 +634,7 @@ def show_result_screen(conn):
         st.success("Alle Fragen richtig beantwortet – stark!")
 
     st.button("Neue Runde", type="primary", on_click=_neue_runde)
+    _lernstand_sichern_button("sichern_ergebnis")
 
 
 # ------------------------------------------------------------------ main

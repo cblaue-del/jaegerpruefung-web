@@ -45,7 +45,9 @@ CREATE TABLE IF NOT EXISTS stats (
     question_id INTEGER PRIMARY KEY REFERENCES questions(id) ON DELETE CASCADE,
     mal_gezeigt INTEGER NOT NULL DEFAULT 0,
     mal_richtig INTEGER NOT NULL DEFAULT 0,
-    zuletzt_falsch INTEGER NOT NULL DEFAULT 0
+    zuletzt_falsch INTEGER NOT NULL DEFAULT 0,
+    serie_richtig INTEGER NOT NULL DEFAULT 0,
+    zuletzt_beantwortet TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -63,14 +65,16 @@ def init_db(conn):
     _migrate_add_column(conn, "bild", "TEXT DEFAULT ''")
     _migrate_add_column(conn, "typ", "TEXT DEFAULT 'mc'")
     _migrate_add_column(conn, "audio", "TEXT DEFAULT ''")
+    _migrate_add_column(conn, "serie_richtig", "INTEGER NOT NULL DEFAULT 0", tabelle="stats")
+    _migrate_add_column(conn, "zuletzt_beantwortet", "TEXT NOT NULL DEFAULT ''", tabelle="stats")
 
 
-def _migrate_add_column(conn, spalte, definition):
-    """Fügt eine Spalte nachträglich zur Tabelle 'questions' hinzu, falls die
+def _migrate_add_column(conn, spalte, definition, tabelle="questions"):
+    """Fügt eine Spalte nachträglich zu einer Tabelle hinzu, falls die
     Datenbank aus einer älteren App-Version stammt und sie noch fehlt."""
-    spalten = [r["name"] for r in conn.execute("PRAGMA table_info(questions)").fetchall()]
+    spalten = [r["name"] for r in conn.execute(f"PRAGMA table_info({tabelle})").fetchall()]
     if spalte not in spalten:
-        conn.execute(f"ALTER TABLE questions ADD COLUMN {spalte} {definition}")
+        conn.execute(f"ALTER TABLE {tabelle} ADD COLUMN {spalte} {definition}")
         conn.commit()
 
 
@@ -396,14 +400,52 @@ def get_questions(conn, kategorie=None, nur_falsche=False):
 
 
 def record_attempt(conn, question_id, correct):
+    """Hält eine Antwort fest (Anzahl, richtig, Serie in Folge, Zeitpunkt)."""
+    richtig = 1 if correct else 0
+    jetzt = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     conn.execute(
-        "INSERT INTO stats (question_id, mal_gezeigt, mal_richtig, zuletzt_falsch) "
-        "VALUES (?, 1, ?, ?) "
+        "INSERT INTO stats (question_id, mal_gezeigt, mal_richtig, zuletzt_falsch, "
+        "serie_richtig, zuletzt_beantwortet) "
+        "VALUES (?, 1, ?, ?, ?, ?) "
         "ON CONFLICT(question_id) DO UPDATE SET "
         "mal_gezeigt = mal_gezeigt + 1, "
         "mal_richtig = mal_richtig + excluded.mal_richtig, "
-        "zuletzt_falsch = excluded.zuletzt_falsch",
-        (question_id, 1 if correct else 0, 0 if correct else 1),
+        "zuletzt_falsch = excluded.zuletzt_falsch, "
+        "serie_richtig = CASE WHEN excluded.mal_richtig = 1 THEN serie_richtig + 1 ELSE 0 END, "
+        "zuletzt_beantwortet = excluded.zuletzt_beantwortet",
+        (question_id, richtig, 1 - richtig, richtig, jetzt),
+    )
+    conn.commit()
+
+
+def get_stats_map(conn):
+    """Lernstand aller Fragen: {question_id: {gezeigt, richtig, serie,
+    zuletzt_falsch, zuletzt}} (im Format von quiz_logic)."""
+    rows = conn.execute(
+        "SELECT question_id, mal_gezeigt, mal_richtig, zuletzt_falsch, "
+        "serie_richtig, zuletzt_beantwortet FROM stats"
+    ).fetchall()
+    return {
+        r["question_id"]: {
+            "gezeigt": r["mal_gezeigt"],
+            "richtig": r["mal_richtig"],
+            "serie": r["serie_richtig"],
+            "zuletzt_falsch": r["zuletzt_falsch"],
+            "zuletzt": r["zuletzt_beantwortet"] or "",
+        }
+        for r in rows
+    }
+
+
+def get_question_ids(conn):
+    return [r["id"] for r in conn.execute("SELECT id FROM questions").fetchall()]
+
+
+def reset_stats(conn):
+    """Setzt den gesamten Lernstand zurück (Fragen bleiben unverändert)."""
+    conn.execute(
+        "UPDATE stats SET mal_gezeigt = 0, mal_richtig = 0, zuletzt_falsch = 0, "
+        "serie_richtig = 0, zuletzt_beantwortet = ''"
     )
     conn.commit()
 
