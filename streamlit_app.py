@@ -147,7 +147,8 @@ def show_start_screen(conn):
         )
         return
 
-    st.caption(f"{total} Fragen in der Datenbank")
+    stand = db.format_db_stand(conn)
+    st.caption(f"{total} Fragen in der Datenbank" + (f"  ·  Stand: {stand}" if stand else ""))
 
     kategorien = db.list_categories(conn)
     gewaehlte_kategorien = st.multiselect(
@@ -262,15 +263,13 @@ def _pruefe_antwort():
         is_correct = session.check_text(eingabe)
         st.session_state.selected_text = eingabe
     else:
-        if session.is_multi(q):
-            selected = {
-                a["letter"]
-                for a in q["antworten"]
-                if st.session_state.get(f"cb_{qid}_{a['letter']}", False)
-            }
-        else:
-            val = st.session_state.get(f"radio_{qid}")
-            selected = {val} if val else set()
+        # Immer Mehrfachauswahl (Checkboxen), auch wenn nur eine Antwort
+        # richtig ist – so verrät die Bedienung nicht, wie viele gesucht sind.
+        selected = {
+            a["letter"]
+            for a in q["antworten"]
+            if st.session_state.get(f"cb_{qid}_{a['letter']}", False)
+        }
         if not selected:
             st.session_state.pruef_hinweis = "Bitte wähle mindestens eine Antwort aus."
             return
@@ -296,9 +295,17 @@ def show_question_screen(conn):
     q = session.current
     qid = q["id"]
 
-    kopf_links, kopf_rechts = st.columns([3, 1])
+    richtig, beantwortet = session.score
+    kopf_text = (
+        f"Frage {session.position} von {session.total}"
+        f"  ·  ✅ {richtig} richtig  ·  ❌ {beantwortet - richtig} falsch"
+    )
+    if db.hat_erlaeuterung(q):
+        kopf_text += "  ·  💡 Erläuterung vorhanden"
+
+    kopf_links, kopf_rechts = st.columns([4, 1])
     with kopf_links:
-        st.caption(f"Frage {session.position} von {session.total}")
+        st.caption(kopf_text)
     with kopf_rechts:
         if q["kategorie"]:
             st.caption(q["kategorie"])
@@ -316,12 +323,11 @@ def show_question_screen(conn):
         return
 
     ist_text = QuizSession.is_text(q)
-    multi = session.is_multi(q)
 
     if ist_text:
         st.caption("(Antwort bitte eintippen)")
-    elif multi:
-        st.caption("(Mehrere Antworten können richtig sein)")
+    else:
+        st.caption("(Es können eine oder mehrere Antworten richtig sein)")
 
     if qid not in st.session_state.answer_order:
         geordnet = list(q["antworten"])
@@ -335,26 +341,11 @@ def show_question_screen(conn):
 
     if ist_text:
         st.text_input("Deine Antwort", key=f"text_{qid}", disabled=checked)
-    elif multi:
+    else:
         for pos, antwort in enumerate(antworten):
             letter = antwort["letter"]
             label = _antwort_label(pos, antwort, correct_letters, selected_letters, checked)
             st.checkbox(label, key=f"cb_{qid}_{letter}", disabled=checked)
-    else:
-        optionen = [a["letter"] for a in antworten]
-        beschriftung = {
-            a["letter"]: _antwort_label(i, a, correct_letters, selected_letters, checked)
-            for i, a in enumerate(antworten)
-        }
-        st.radio(
-            "Antwort wählen",
-            optionen,
-            index=None,
-            format_func=lambda l: beschriftung[l],
-            key=f"radio_{qid}",
-            disabled=checked,
-            label_visibility="collapsed",
-        )
 
     if st.session_state.pruef_hinweis:
         st.warning(st.session_state.pruef_hinweis)
