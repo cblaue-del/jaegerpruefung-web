@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import os
 import re
+from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -75,8 +76,54 @@ def _parse_zeit(text):
     return z if z.tzinfo else z.replace(tzinfo=timezone.utc)
 
 
+def _fehlertext(antwort):
+    """Verständlicher Fehlertext aus einer Fehlerantwort von Supabase. Die
+    Antwort enthält Fehlercode und -meldung (keine Zugangsdaten)."""
+    text = f"Der Online-Speicher meldet einen Fehler ({antwort.status_code})"
+    try:
+        d = antwort.json()
+        code = str(d.get("code") or "")[:20]
+        meldung = str(d.get("message") or "")[:200]
+        zusatz = " – ".join(t for t in (code, meldung) if t)
+        if zusatz:
+            text += f": {zusatz}"
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return text + "."
+
+
+def _pruefe_konfiguration(url, key):
+    """Prüft URL und Schlüssel aus den Streamlit-Secrets und gibt sie bereinigt
+    zurück. Typische Fehler: nur ein Teil des Schlüssels kopiert (Platzhalter
+    '…', maskierte Anzeige '••••'), Leerzeichen oder Zeilenumbrüche."""
+    url = (url or "").strip()
+    key = (key or "").strip()
+    teile = urlsplit(url)
+    if teile.scheme != "https" or not teile.netloc or not url.isascii() or " " in url:
+        raise CloudFehler(
+            "Die Supabase-URL in den Secrets ist ungültig. Sie muss mit https:// beginnen "
+            "und z. B. so aussehen: https://abcdefgh.supabase.co"
+        )
+    # Nur Schema + Host verwenden: Wurde z. B. die 'Data API'-Adresse mit
+    # angehängtem /rest/v1 kopiert, würde der Pfad doppelt angehängt (-> 404).
+    url = f"https://{teile.netloc}"
+    if not key:
+        raise CloudFehler("In den Secrets fehlt der Supabase-Schlüssel (key).")
+    fremd = sorted({c for c in key if not (c.isascii() and c.isprintable() and c != " ")})
+    if fremd:
+        zeichen = ", ".join(f"{c!r} (U+{ord(c):04X})" if c.isprintable() else f"U+{ord(c):04X}" for c in fremd)
+        raise CloudFehler(
+            "Der Supabase-Schlüssel in den Secrets enthält ungültige Zeichen: "
+            f"{zeichen}. Das passiert, wenn nur ein Teil oder die maskierte Anzeige "
+            "(••••) kopiert wurde. Bitte den vollständigen Schlüssel in Supabase über "
+            "den Kopieren-Knopf erneut kopieren und in den Secrets ersetzen."
+        )
+    return url, key
+
+
 class SupabaseLernstand:
     def __init__(self, url, key, session=None, timeout=10, jetzt=None):
+        url, key = _pruefe_konfiguration(url, key)
         self.basis = url.rstrip("/") + "/rest/v1"
         self.session = session or requests.Session()
         self.timeout = timeout
@@ -97,10 +144,15 @@ class SupabaseLernstand:
                 methode, f"{self.basis}/{tabelle}", params=params, json=daten,
                 headers=header, timeout=self.timeout,
             )
+        except UnicodeError as e:
+            raise CloudFehler(
+                "Die Zugangsdaten für den Online-Speicher enthalten ungültige Zeichen. "
+                "Bitte Supabase-URL und Schlüssel in den Secrets prüfen."
+            ) from e
         except requests.RequestException as e:
             raise CloudFehler("Der Online-Speicher ist gerade nicht erreichbar.") from e
         if r.status_code not in ok:
-            raise CloudFehler(f"Der Online-Speicher meldet einen Fehler ({r.status_code}).")
+            raise CloudFehler(_fehlertext(r))
         return r
 
     # ------------------------------------------------------- Benutzer
